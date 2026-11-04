@@ -9,6 +9,7 @@
 #include <vector>
 #include "WebView2.h"
 #include "resource.h"
+#include "extensions.h"
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
@@ -21,10 +22,11 @@ constexpr int kTabs = 109, kNewTab = 110, kCloseTab = 111, kNextTab = 112, kPrev
 constexpr int kSelectTab = 120;
 constexpr int kMinimize = 130, kMaximize = 131, kExit = 132;
 constexpr int kMenu = 140, kNewWindow = 141, kZoomOut = 142, kZoomReset = 143;
-constexpr int kZoomIn = 144, kFullscreen = 145, kHistory = 146, kExitAll = 147, kMenuTab = 148;
+constexpr int kZoomIn = 144, kFullscreen = 145, kHistory = 146, kExitAll = 147, kMenuTab = 148, kExtensions = 149;
 constexpr wchar_t kMenuClass[] = L"Liteview.Menu";
 constexpr UINT kDispatchKey = WM_APP + 1;
 constexpr UINT kCloseTabById = WM_APP + 2;
+constexpr UINT kStoreInstall = WM_APP + 3;
 constexpr COLORREF kSurface = RGB(246, 247, 249), kInk = RGB(40, 48, 59);
 struct Browser;
 std::vector<Browser*> browsers;
@@ -40,9 +42,9 @@ h1{font-size:36px;letter-spacing:-1.4px;font-weight:600;margin:0 0 8px}p{color:#
 LR"HTML(<h1>Liteview</h1><p>从地址栏开始。输入网址，或搜索你想知道的事。</p><div class="row"><span>输入网址或搜索</span><span><kbd>Ctrl</kbd> + <kbd>L</kbd></span></div><div class="row"><span>后退 / 前进</span><span><kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd></span></div><div class="row"><span>刷新页面</span><kbd>F5</kbd></div><hr><footer>轻量化绿色版浏览器 · 数据保存在程序旁的 Data 文件夹</footer></main></html>)HTML";
 
 struct Tab {
-    int id{};
-    bool loading = false, homePending = false, historyPage = false;
-    std::wstring title = L"新标签页", addressText, historyKey;
+    int id{}, homeRequest{};
+    bool loading = false, homePending = false, historyPage = false, extensionsPage = false;
+    std::wstring title = L"新标签页", addressText, historyKey, initialUrl, extensionStoreId;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
     ComPtr<ICoreWebView2NewWindowRequestedEventArgs> popup;
@@ -70,6 +72,7 @@ struct Browser {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
 
+    std::wstring pendingStoreId;
     void ShowMenu();
     void CloseMenu();
     void RefreshZoom();
@@ -170,6 +173,7 @@ struct Browser {
         LPWSTR source = nullptr;
         if (SUCCEEDED(tab->web->get_Source(&source)) && source) {
             tab->addressText = wcscmp(source, L"about:blank") == 0 ? L"" : source;
+            if (tab->extensionsPage && (tab->addressText.empty() || tab->addressText.starts_with(L"data:text/html;charset=utf-8;base64,"))) tab->addressText = Extensions::kPage;
             if (tab->historyPage && tab->addressText.starts_with(L"data:text/html;charset=utf-8;base64,")) tab->addressText.clear();
             if (id == activeId) SetWindowTextW(address, tab->addressText.c_str());
         }
@@ -196,6 +200,7 @@ struct Browser {
         SaveAddress();
         activeId = tabs[index].id;
         controller = tabs[index].controller; web = tabs[index].web;
+        Extensions::Active(web.Get());
         loading = tabs[index].loading; ready = web != nullptr;
         TabCtrl_SetCurSel(tabStrip, index);
         for (auto& tab : tabs) if (tab.controller)
@@ -234,6 +239,7 @@ struct Browser {
         const bool active = id == activeId;
         if (active) { web.Reset(); controller.Reset(); }
         FinishPopup(*tab);
+        Extensions::Close(tab->web.Get());
         if (tab->controller) tab->controller->Close();
         tabs.erase(tabs.begin() + index);
         TabCtrl_DeleteItem(tabStrip, index);
@@ -251,6 +257,7 @@ struct Browser {
         closing = true; web.Reset(); controller.Reset();
         for (auto& tab : tabs) {
             FinishPopup(tab);
+            Extensions::Close(tab.web.Get());
             if (tab.controller) tab.controller->Close();
         }
         tabs.clear(); environment.Reset();
@@ -306,14 +313,21 @@ struct Browser {
         if (old) DeleteObject(old);
     }
 
-    void Home() {
-        if (web) {
-            auto* tab = FindTab(activeId);
-            tab->historyPage = false;
-            tab->homePending = true;
-            const HRESULT hr = web->NavigateToString(kHomePage);
-            if (FAILED(hr)) { tab->homePending = false; Error(L"无法打开起始页。", hr); }
-        }
+    void Home(int id = 0, bool newTabPage = false) {
+        if (!id) id = activeId;
+        auto* tab = FindTab(id);
+        if (!tab || !tab->web) return;
+        tab->historyPage = false; tab->extensionsPage = false;
+        tab->homePending = true;
+        const int request = ++tab->homeRequest;
+        Extensions::HomeUrl(tab->web.Get(), dataPath, newTabPage, [this, id, request](std::wstring url) {
+            auto* current = FindTab(id);
+            // An address entered, a navigation started, or a tab closed while
+            // the runtime enumerated extensions must supersede this request.
+            if (!current || current->homeRequest != request) return;
+            const HRESULT hr = url.empty() ? current->web->NavigateToString(kHomePage) : current->web->Navigate(url.c_str());
+            if (FAILED(hr)) { current->homePending = false; Error(L"无法打开起始页。", hr); }
+        });
     }
 
     static std::wstring SearchUrl(const std::wstring& text) {
@@ -335,6 +349,7 @@ struct Browser {
         if (start == std::wstring::npos) return {};
         text = text.substr(start, text.find_last_not_of(L" \t\r\n") - start + 1);
         if (text.size() > 1 && text.front() == L'"' && text.back() == L'"') text = text.substr(1, text.size() - 2);
+        if (text == Extensions::kPage) return text;
         if (_wcsnicmp(text.c_str(), L"http://", 7) == 0 || _wcsnicmp(text.c_str(), L"https://", 8) == 0 ||
             _wcsnicmp(text.c_str(), L"file://", 7) == 0 || _wcsnicmp(text.c_str(), L"about:", 6) == 0) return text;
         if ((text.size() > 2 && text[1] == L':' && (text[2] == L'\\' || text[2] == L'/')) || text.starts_with(L"\\\\")) {
@@ -358,8 +373,10 @@ struct Browser {
         std::wstring input(static_cast<size_t>(length) + 1, L'\0');
         GetWindowTextW(address, input.data(), length + 1);
         input.resize(length);
+        if (auto* tab = FindTab(activeId)) ++tab->homeRequest;
         const auto url = ResolveAddress(input);
         if (url.empty()) { Home(); return; }
+        if (url == Extensions::kPage) { if (auto* tab = FindTab(activeId)) tab->extensionsPage = true; Extensions::Show(window, web.Get(), dataPath); return; }
         const HRESULT hr = web->Navigate(url.c_str());
         if (FAILED(hr)) { Error(L"无法打开这个地址，请检查网址。", hr); return; }
         controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -374,6 +391,7 @@ struct Browser {
         }
         if (id == kFullscreen) { ToggleFullscreen(); return; }
         if (id == kHistory) { AddTab(nullptr, true); return; }
+        if (id == kExtensions) { OpenExtensions(); return; }
         if (id == kExitAll) {
             if (browsers.empty()) PostMessageW(window, WM_CLOSE, 0, 0);
             else for (auto* browser : browsers) if (!browser->closing) PostMessageW(browser->window, WM_CLOSE, 0, 0);
@@ -440,6 +458,30 @@ struct Browser {
         return true;
     }
 
+    void OpenExtensions(const std::wstring& storeId = L"") {
+        Extensions::Active(web.Get());
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            auto& tab = tabs[i];
+            if (!tab.extensionsPage || (tab.web && !Extensions::IsPage(tab.web.Get()))) continue;
+            const int id = tab.id;
+            ActivateTab(static_cast<int>(i));
+            if (auto* page = FindTab(id)) {
+                if (page->web) Extensions::Show(window, page->web.Get(), dataPath, storeId);
+                else page->extensionStoreId = storeId;
+            }
+            return;
+        }
+        AddTab(nullptr, false, Extensions::kPage, storeId);
+    }
+
+    void OfferStoreInstall(int id) {
+        auto* tab = FindTab(id);
+        if (tab && tab->web && !Extensions::StoreId(tab->addressText).empty()) {
+            if (id == activeId) Extensions::Active(tab->web.Get());
+            tab->web->ExecuteScript(LR"JS((()=>{if(document.getElementById('liteview-install'))return;const b=document.createElement('button');b.id='liteview-install';b.textContent='安装到 Liteview';b.style='position:fixed;right:24px;bottom:24px;z-index:2147483647;padding:12px 20px;border:0;border-radius:7px;background:#245dc4;color:white;font:15px system-ui;cursor:pointer;box-shadow:0 2px 12px #0003';b.onclick=()=>chrome.webview.postMessage('liteview-store-install');document.documentElement.append(b)})())JS", nullptr);
+        }
+    }
+
     void BindEvents(int id) {
         auto* tab = FindTab(id);
         if (!tab) return;
@@ -449,6 +491,8 @@ struct Browser {
         view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
             [this, id](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*) -> HRESULT {
                 if (auto* t = FindTab(id)) {
+                    ++t->homeRequest;
+                    Extensions::Navigating(t->web.Get());
                     t->loading = true;
                     if (id == activeId) { loading = true; InvalidateRect(reload, nullptr, TRUE); }
                 }
@@ -462,6 +506,7 @@ struct Browser {
                 UpdateSource(id); UpdateTitle(id);
                 BOOL success = FALSE; args->get_IsSuccess(&success);
                 if (success) RecordVisit(id);
+                if (success) OfferStoreInstall(id);
                 if (id == activeId) {
                     loading = false; UpdateHistory(); InvalidateRect(reload, nullptr, TRUE);
                     if (t->homePending) FocusAddress();
@@ -470,7 +515,7 @@ struct Browser {
                 return S_OK;
             }).Get(), &token);
         view->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
-            [this, id](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*) -> HRESULT { UpdateSource(id); return S_OK; }).Get(), &token);
+            [this, id](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*) -> HRESULT { UpdateSource(id); OfferStoreInstall(id); return S_OK; }).Get(), &token);
         view->add_HistoryChanged(Callback<ICoreWebView2HistoryChangedEventHandler>(
             [this, id](ICoreWebView2*, IUnknown*) -> HRESULT { if (id == activeId) UpdateHistory(); return S_OK; }).Get(), &token);
         view->add_DocumentTitleChanged(Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
@@ -489,13 +534,22 @@ struct Browser {
         view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
             [this, id](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                 auto* tab = FindTab(id);
-                if (!tab || !tab->historyPage) return S_OK;
+                if (!tab) return S_OK;
+                Extensions::Message(tab->web.Get(), args);
                 // A per-document nonce authenticates the internal page, including
                 // WebView2's data-URL restoration after Back navigation.
                 LPWSTR message = nullptr;
                 if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
                     const std::wstring text = message;
-                    if (!tab->historyKey.empty() && text.starts_with(tab->historyKey)) {
+                    if (text == L"liteview-store-install" && id == activeId) {
+                        LPWSTR source{}, current{}; args->get_Source(&source); tab->web->get_Source(&current);
+                        if (source && current && wcscmp(source, current) == 0) {
+                            const auto storeId = Extensions::StoreId(source);
+                            if (!storeId.empty() && pendingStoreId.empty()) { pendingStoreId = storeId; PostMessageW(window, kStoreInstall, 0, 0); }
+                        }
+                        CoTaskMemFree(source); CoTaskMemFree(current);
+                    }
+                    if (tab->historyPage && !tab->historyKey.empty() && text.starts_with(tab->historyKey)) {
                         const auto url = text.substr(tab->historyKey.size());
                         if (url.starts_with(L"https://") || url.starts_with(L"http://") || url.starts_with(L"file://")) tab->web->Navigate(url.c_str());
                     }
@@ -536,11 +590,12 @@ struct Browser {
             }).Get(), &token);
     }
 
-    void AddTab(ICoreWebView2NewWindowRequestedEventArgs* popup = nullptr, bool history = false) {
+    void AddTab(ICoreWebView2NewWindowRequestedEventArgs* popup = nullptr, bool history = false, const std::wstring& url = L"", const std::wstring& extensionId = L"") {
         if (!environment || closing) return;
         Tab tab;
         tab.id = ++nextId;
-        tab.historyPage = history;
+        tab.historyPage = history; tab.initialUrl = url;
+        tab.extensionsPage = url == Extensions::kPage; tab.extensionStoreId = extensionId;
         if (history) {
             GUID guid{}; wchar_t key[40]{};
             if (FAILED(CoCreateGuid(&guid))) return;
@@ -573,6 +628,7 @@ struct Browser {
                         return S_OK;
                     }
                     BindEvents(id);
+                    if (tabs.size() == 1) Extensions::Restore(t->web.Get(), dataPath);
                     RECT client{}; GetClientRect(window, &client);
                     RECT bounds{0, fullscreen ? 0 : Px(93), client.right, std::max<LONG>(fullscreen ? 0 : Px(93), client.bottom)};
                     t->controller->put_Bounds(bounds);
@@ -580,11 +636,10 @@ struct Browser {
                     if (id == activeId) ActivateTab(IndexOf(id), false);
                     // Returning the actual WebView preserves window.opener and script popups.
                     if (t->popup) FinishPopup(*t, t->web.Get());
+                    else if (t->extensionsPage) { Extensions::Show(window, t->web.Get(), dataPath, t->extensionStoreId); t->extensionStoreId.clear(); t->initialUrl.clear(); }
+                    else if (!t->initialUrl.empty()) { t->web->Navigate(t->initialUrl.c_str()); t->initialUrl.clear(); }
                     else if (t->historyPage) t->web->NavigateToString(HistoryPage(t->historyKey).c_str());
-                    else {
-                        t->homePending = true;
-                        t->web->NavigateToString(kHomePage);
-                    }
+                    else Home(id, true);
                     return S_OK;
                 }).Get());
         if (FAILED(hr)) {
@@ -599,7 +654,7 @@ struct Browser {
             MessageBoxW(window, L"无法在程序旁创建或写入 Data 文件夹。\n请把 Liteview 放到有写入权限的普通文件夹，再重新打开。", L"Liteview", MB_OK | MB_ICONERROR);
             return;
         }
-        const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, dataPath.c_str(), nullptr,
+        const HRESULT hr = Extensions::CreateEnvironment(dataPath,
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
                 [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
                     if (closing) return S_OK;
@@ -778,7 +833,7 @@ void Browser::ShowMenu() {
     RegisterClassW(&cls);
     RECT anchor{}; GetWindowRect(menuButton, &anchor);
     MONITORINFO monitor{sizeof(monitor)}; GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-    const int width = Px(306), height = Px(240);
+    const int width = Px(306), height = Px(278);
     const int left = std::clamp<LONG>(anchor.right - width, monitor.rcWork.left, monitor.rcWork.right - width);
     const int top = std::max<LONG>(monitor.rcWork.top, std::min<LONG>(anchor.bottom + Px(5), monitor.rcWork.bottom - height));
     menuPopup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kMenuClass, L"Liteview 菜单",
@@ -1015,7 +1070,8 @@ LRESULT CALLBACK MenuProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         button(kZoomIn, L"+", 196, 90, 36);
         button(kFullscreen, L"全屏", 238, 90, 58);
         button(kHistory, L"历史记录\tCtrl+H", 8, 140, 288);
-        button(kExitAll, L"关闭 Liteview", 8, 194, 288);
+        button(kExtensions, L"扩展", 8, 176, 288);
+        button(kExitAll, L"关闭 Liteview", 8, 232, 288);
         return 0;
     }
     case WM_ACTIVATE:
@@ -1039,7 +1095,7 @@ LRESULT CALLBACK MenuProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT paint{}; HDC dc = BeginPaint(window, &paint); RECT client{}; GetClientRect(window, &client);
         FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(228, 232, 238)); HGDIOBJ previous = SelectObject(dc, pen);
-        for (int y : {84, 132, 184}) {
+        for (int y : {84, 132, 222}) {
             MoveToEx(dc, browser->Px(10), browser->Px(y), nullptr); LineTo(dc, client.right - browser->Px(10), browser->Px(y));
         }
         SelectObject(dc, previous); DeleteObject(pen); EndPaint(window, &paint); return 0;
@@ -1137,6 +1193,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (HIWORD(wp) == BN_CLICKED) browser->Command(LOWORD(wp));
         return 0;
     case kDispatchKey: browser->Command(static_cast<int>(wp)); return 0;
+    case Extensions::kPageReady:
+        for (auto& tab : browser->tabs) if (tab.web.Get() == reinterpret_cast<ICoreWebView2*>(lp)) { tab.extensionsPage = true; tab.addressText = Extensions::kPage; if (tab.id == browser->activeId) SetWindowTextW(browser->address, Extensions::kPage); browser->UpdateSource(tab.id); break; }
+        return 0;
+    case Extensions::kOpenPage:
+        if (lp) { const std::wstring url = reinterpret_cast<LPCWSTR>(lp); if (url == L"https://microsoftedge.microsoft.com/addons" || url.starts_with(L"chrome-extension://")) browser->AddTab(nullptr, false, url); }
+        return 0;
+    case kStoreInstall: {
+        const auto id = std::move(browser->pendingStoreId); browser->pendingStoreId.clear();
+        if (!id.empty()) browser->OpenExtensions(id);
+        return 0;
+    }
     case kCloseTabById: browser->CloseTab(static_cast<int>(wp)); return 0;
     case WM_NOTIFY:
         if (reinterpret_cast<NMHDR*>(lp)->hwndFrom == browser->tabStrip &&
@@ -1265,6 +1332,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     for (auto* browser : browsers) { browser->Shutdown(); delete browser; }
     browsers.clear();
+    Extensions::Shutdown();
     CoUninitialize();
     return static_cast<int>(message.wParam);
 }

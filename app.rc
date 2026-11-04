@@ -1,2 +1,4 @@
 #include "resource.h"
 IDI_LITEVIEW ICON "assets\\app.ico"
+IDR_EXTENSION_IMPORT RCDATA "assets\\extension-import.ps1"
+IDR_EXTENSIONS_PAGE RCDATA "assets\\extensions.html"

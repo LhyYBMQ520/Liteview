@@ -15,12 +15,16 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="extensions.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClInclude Include="extensions.h"><Filter>头文件</Filter></ClInclude>
+    <None Include="assets\extension-import.ps1"><Filter>资源文件</Filter></None>
     <ClCompile Include="main.cpp"><Filter>源文件</Filter></ClCompile>
     <Manifest Include="app.manifest"><Filter>资源文件</Filter></Manifest>
     <ResourceCompile Include="app.rc"><Filter>资源文件</Filter></ResourceCompile>
     <ClInclude Include="resource.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="assets\home-icon.inc"><Filter>资源文件</Filter></ClInclude>
     <Image Include="assets\app.ico"><Filter>资源文件</Filter></Image>
+    <None Include="assets\extensions.html" />
     <None Include="assets\app.svg"><Filter>资源文件</Filter></None>
     <None Include="README.md" />
     <None Include="PORTABLE.txt" />

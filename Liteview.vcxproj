@@ -47,7 +47,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <AdditionalLibraryDirectories>$(WebView2SdkDir)\build\native\$(WebView2Arch);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>WebView2LoaderStatic.lib;comctl32.lib;dwmapi.lib;shlwapi.lib;ole32.lib;oleaut32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>WebView2LoaderStatic.lib;comctl32.lib;dwmapi.lib;shlwapi.lib;ole32.lib;oleaut32.lib;version.lib;crypt32.lib;bcrypt.lib;shell32.lib;runtimeobject.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
     <Manifest><AdditionalManifestFiles>$(ProjectDir)app.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles></Manifest>
@@ -71,8 +71,9 @@ copy /Y "$(WebView2SdkDir)\LICENSE.txt" "$(OutDir)WebView2-LICENSE.txt" &gt;nul<
     <ClCompile><RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary><PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <Link><GenerateDebugInformation>true</GenerateDebugInformation></Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="main.cpp" /></ItemGroup>
-  <ItemGroup><ResourceCompile Include="app.rc" /><ClInclude Include="resource.h" /><ClInclude Include="assets\home-icon.inc" /><Image Include="assets\app.ico" /><None Include="assets\app.svg" /></ItemGroup>
+  <ItemGroup><ClCompile Include="main.cpp" /><ClCompile Include="extensions.cpp" /></ItemGroup>
+  <ItemGroup><ResourceCompile Include="app.rc" /><ClInclude Include="resource.h" /><ClInclude Include="extensions.h" /><ClInclude Include="assets\home-icon.inc" /><Image Include="assets\app.ico" /><None Include="assets\extensions.html" />
+    <None Include="assets\app.svg" /><None Include="assets\extension-import.ps1" /></ItemGroup>
   <ItemGroup><Manifest Include="app.manifest" /><None Include="README.md" /><None Include="PORTABLE.txt" /><None Include="build.ps1" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="CheckWebView2Sdk" BeforeTargets="PrepareForBuild">

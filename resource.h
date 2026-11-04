@@ -1,2 +1,4 @@
 #pragma once
 #define IDI_LITEVIEW 101
+#define IDR_EXTENSION_IMPORT 102
+#define IDR_EXTENSIONS_PAGE 103
