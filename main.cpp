@@ -28,6 +28,10 @@ constexpr UINT kDispatchKey = WM_APP + 1;
 constexpr UINT kCloseTabById = WM_APP + 2;
 constexpr UINT kStoreInstall = WM_APP + 3;
 constexpr COLORREF kSurface = RGB(246, 247, 249), kInk = RGB(40, 48, 59);
+constexpr int kTabHeight = 42, kTabTop = 3;
+constexpr int kCaptionHeight = kTabHeight + 8;
+constexpr int kToolbarTop = kCaptionHeight + 11;
+constexpr int kWebContentTop = kToolbarTop + 46;
 struct Browser;
 std::vector<Browser*> browsers;
 Browser* CreateBrowserWindow(int show, Browser* source = nullptr);
@@ -124,7 +128,7 @@ struct Browser {
             if (right) return HTRIGHT;
         }
         POINT client = screen; ScreenToClient(window, &client);
-        if (client.y < Px(36)) {
+        if (client.y < Px(kCaptionHeight)) {
             RECT rect{};
             for (HWND control : {tabStrip, newTab, minimize, maximize, exit}) {
                 GetWindowRect(control, &rect);
@@ -270,20 +274,25 @@ struct Browser {
             if (controller) controller->put_Bounds(client);
             return;
         }
-        const int pad = Px(12), gap = Px(6), size = Px(34), top = Px(47);
+        const int pad = Px(12), gap = Px(6), size = Px(34), top = Px(kToolbarTop);
         const HWND captionButtons[] = {minimize, maximize, exit};
         int captionX = CaptionButtonsLeft();
         for (HWND button : captionButtons) {
-            MoveWindow(button, captionX, 0, Px(46), Px(36), TRUE); captionX += Px(46);
+            MoveWindow(button, captionX, 0, Px(46), Px(kCaptionHeight), TRUE); captionX += Px(46);
         }
         // Leave room for the adjacent +, a drag region, and the native caption buttons.
         const int available = std::max(Px(110), CaptionButtonsLeft() - Px(90));
         const int count = std::max(1, static_cast<int>(tabs.size()));
         const int width = std::clamp((available - Px(8)) / count, Px(110), Px(210));
         const int stripWidth = std::min(available, count * width + Px(8));
-        MoveWindow(tabStrip, Px(8), Px(3), stripWidth, Px(34), TRUE);
-        TabCtrl_SetItemSize(tabStrip, width, Px(29));
-        MoveWindow(newTab, Px(8) + stripWidth + Px(4), Px(3), Px(30), Px(30), TRUE);
+        const int tabTop = Px(kTabTop), tabHeight = Px(kTabHeight), newTabSize = Px(30);
+        MoveWindow(tabStrip, Px(8), tabTop, stripWidth, Px(kCaptionHeight) - tabTop, TRUE);
+        TabCtrl_SetItemSize(tabStrip, width, tabHeight);
+        RECT firstTab{};
+        const int tabCenter = TabCtrl_GetItemRect(tabStrip, 0, &firstTab)
+            ? (firstTab.top + firstTab.bottom) / 2 : tabHeight / 2;
+        MoveWindow(newTab, Px(8) + stripWidth + Px(4), tabTop + tabCenter - newTabSize / 2,
+            newTabSize, newTabSize, TRUE);
         InvalidateRect(newTab, nullptr, FALSE);
         POINT cursor{}; GetCursorPos(&cursor);
         if (WindowFromPoint(cursor) == tabStrip) { ScreenToClient(tabStrip, &cursor); UpdateTabHover(cursor); }
@@ -297,7 +306,8 @@ struct Browser {
         MoveWindow(go, addressFrame.right - Px(31), top + Px(3), Px(28), Px(28), TRUE);
         MoveWindow(menuButton, client.right - pad - size, top, size, size, TRUE);
         if (controller) {
-            RECT bounds{0, Px(93), client.right, std::max<LONG>(Px(93), client.bottom)};
+            const int contentTop = Px(kWebContentTop);
+            RECT bounds{0, contentTop, client.right, std::max<LONG>(contentTop, client.bottom)};
             controller->put_Bounds(bounds);
         }
         InvalidateRect(window, nullptr, FALSE);
@@ -630,7 +640,8 @@ struct Browser {
                     BindEvents(id);
                     if (tabs.size() == 1) Extensions::Restore(t->web.Get(), dataPath);
                     RECT client{}; GetClientRect(window, &client);
-                    RECT bounds{0, fullscreen ? 0 : Px(93), client.right, std::max<LONG>(fullscreen ? 0 : Px(93), client.bottom)};
+                    const int contentTop = fullscreen ? 0 : Px(kWebContentTop);
+                    RECT bounds{0, contentTop, client.right, std::max<LONG>(contentTop, client.bottom)};
                     t->controller->put_Bounds(bounds);
                     t->controller->put_IsVisible(id == activeId && !IsIconic(window));
                     if (id == activeId) ActivateTab(IndexOf(id), false);
@@ -913,6 +924,19 @@ LRESULT CALLBACK ButtonProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UIN
     return DefSubclassProc(window, message, wp, lp);
 }
 
+void DrawCross(HDC dc, int x, int y, int d, int spread) {
+    // Build the stroke from mirrored pixel lines. LineTo excludes its endpoint.
+    for (int offset = -spread; offset <= spread; ++offset) {
+        const int leftInset = std::max(0, offset), topInset = std::max(0, -offset);
+        const int start = -d + leftInset, end = d - topInset;
+        const int top = y - d + topInset, bottom = y + d - leftInset;
+        MoveToEx(dc, x + start, top, nullptr);
+        LineTo(dc, x + end + 1, bottom + 1);
+        MoveToEx(dc, x - start, top, nullptr);
+        LineTo(dc, x - end - 1, bottom + 1);
+    }
+}
+
 void DrawTab(const Browser& browser, const DRAWITEMSTRUCT& item) {
     if (item.itemID >= browser.tabs.size()) return;
     // Tab item rectangles can extend beyond the visible strip during insertion/scrolling.
@@ -934,16 +958,15 @@ void DrawTab(const Browser& browser, const DRAWITEMSTRUCT& item) {
     DrawTextW(item.hDC, tab.title.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     const int x = rect.right - browser.Px(13), y = (rect.top + rect.bottom) / 2, d = browser.Px(3);
     if (hot && browser.hotTabClose) {
-        fill = CreateSolidBrush(RGB(214, 222, 232));
+        fill = CreateSolidBrush(RGB(193, 203, 215));
         HGDIOBJ oldBrush = SelectObject(item.hDC, fill), previousPen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
         const int radius = browser.Px(10);
         RoundRect(item.hDC, x - radius, y - radius, x + radius, y + radius, browser.Px(6), browser.Px(6));
         SelectObject(item.hDC, previousPen); SelectObject(item.hDC, oldBrush); DeleteObject(fill);
     }
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, browser.Px(1)), RGB(100, 110, 122));
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(100, 110, 122));
     HGDIOBJ oldPen = SelectObject(item.hDC, pen);
-    MoveToEx(item.hDC, x - d, y - d, nullptr); LineTo(item.hDC, x + d + 1, y + d + 1);
-    MoveToEx(item.hDC, x + d, y - d, nullptr); LineTo(item.hDC, x - d - 1, y + d + 1);
+    DrawCross(item.hDC, x, y, d, browser.Px(1) - 1);
     SelectObject(item.hDC, oldPen); SelectObject(item.hDC, oldFont); DeleteObject(pen);
     RestoreDC(item.hDC, saved);
 }
@@ -985,33 +1008,41 @@ void DrawButton(const Browser& browser, const DRAWITEMSTRUCT& item) {
         }
         SelectObject(dc, previous); return;
     }
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, browser.Px(caption ? 1 : 2)),
+    const bool cross = item.CtlID == kExit || (item.CtlID == kReload && browser.loading);
+    const int penWidth = cross || item.CtlID == kMenu ? 1 : std::max(1, browser.Px(caption ? 1 : 2));
+    HPEN pen = CreatePen(PS_SOLID, penWidth,
         disabled ? RGB(183, 191, 201) : (red ? RGB(255, 255, 255) : kInk));
     HGDIOBJ oldPen = SelectObject(dc, pen), oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     const int cx = (rect.left + rect.right) / 2, cy = (rect.top + rect.bottom) / 2, d = browser.Px(6);
     auto line = [&](int x1, int y1, int x2, int y2) { MoveToEx(dc, x1, y1, nullptr); LineTo(dc, x2, y2); };
     switch (item.CtlID) {
-    case kMenu:
-        for (int offset : {-5, 0, 5}) {
-            const int x = cx + browser.Px(offset), r = std::max(1, browser.Px(1));
-            HBRUSH dot = CreateSolidBrush(kInk); HGDIOBJ previous = SelectObject(dc, dot);
-            Ellipse(dc, x - r, cy - r, x + r + 1, cy + r + 1);
-            SelectObject(dc, previous); DeleteObject(dot);
+    case kMenu: {
+        const int diameter = browser.Px(3), radius = diameter / 2;
+        HBRUSH dot = CreateSolidBrush(kInk);
+        HGDIOBJ previousBrush = SelectObject(dc, dot);
+        for (int offset : {-d, 0, d}) {
+            const int left = cx + offset - radius, top = cy - radius;
+            Ellipse(dc, left, top, left + diameter, top + diameter);
         }
+        SelectObject(dc, previousBrush);
+        DeleteObject(dot);
         break;
+    }
     case kMinimize: line(cx - d, cy + 1, cx + d, cy + 1); break;
     case kMaximize:
         if (IsZoomed(browser.window)) {
-            Rectangle(dc, cx - d + 2, cy - d, cx + d, cy + d - 2);
-            HBRUSH fill = CreateSolidBrush(hot || pressed ? highlight : kSurface);
-            HGDIOBJ previous = SelectObject(dc, fill);
-            Rectangle(dc, cx - d, cy - d + 2, cx + d - 2, cy + d);
-            SelectObject(dc, previous); DeleteObject(fill);
+            const int left = cx - d + 1, top = cy - d + 1, right = cx + d - 1, bottom = cy + d - 1;
+            const int offset = browser.Px(2);
+            Rectangle(dc, left, top + offset, right - offset + 1, bottom + 1);
+            // Trace only the rear frame's exposed edges, keeping the front frame hollow.
+            const POINT rear[] = {{left + offset, top + offset}, {left + offset, top},
+                {right, top}, {right, bottom - offset}, {right - offset, bottom - offset}};
+            Polyline(dc, rear, ARRAYSIZE(rear));
         } else Rectangle(dc, cx - d + 1, cy - d + 1, cx + d, cy + d);
         break;
     case kExit:
-        line(cx - d + 1, cy - d + 1, cx + d, cy + d);
-        line(cx + d - 1, cy - d + 1, cx - d, cy + d); break;
+        DrawCross(dc, cx, cy, d - 1, browser.Px(1) - 1);
+        break;
     case kNewTab:
         line(cx - d, cy, cx + d, cy); line(cx, cy - d, cx, cy + d); break;
     case kBack: case kForward: case kGo: {
@@ -1022,11 +1053,13 @@ void DrawButton(const Browser& browser, const DRAWITEMSTRUCT& item) {
         break;
     }
     case kReload:
-        if (browser.loading) { line(cx - d, cy - d, cx + d, cy + d); line(cx + d, cy - d, cx - d, cy + d); }
+        if (browser.loading) DrawCross(dc, cx, cy, d, browser.Px(2) * 2 / 3);
         else {
-            Arc(dc, cx - d, cy - d, cx + d + 1, cy + d + 1, cx + d, cy - d, cx + d, cy);
-            line(cx + d, cy - d - 1, cx + d, cy - 1);
-            line(cx + d, cy - 1, cx + 1, cy - 1);
+            const int wing = browser.Px(4);
+            const int arrowX = cx + d, arrowY = cy - browser.Px(2);
+            const POINT arrow[] = {{arrowX, arrowY - wing}, {arrowX, arrowY}, {arrowX - wing, arrowY}};
+            Arc(dc, cx - d, cy - d, cx + d + 1, cy + d + 1, arrowX, arrowY, cx + d, cy + browser.Px(2));
+            Polyline(dc, arrow, ARRAYSIZE(arrow));
         }
         break;
     case kHome:
@@ -1230,7 +1263,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         HGDIOBJ oldPen = SelectObject(dc, pen), oldBrush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
         const RECT& rect = browser->addressFrame;
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, browser->Px(10), browser->Px(10));
-        MoveToEx(dc, 0, browser->Px(92), nullptr); LineTo(dc, client.right, browser->Px(92));
+        const int dividerY = browser->Px(kWebContentTop) - 1;
+        MoveToEx(dc, 0, dividerY, nullptr); LineTo(dc, client.right, dividerY);
         SelectObject(dc, oldPen); SelectObject(dc, oldBrush); DeleteObject(pen);
         EndPaint(window, &paint); return 0;
     }
